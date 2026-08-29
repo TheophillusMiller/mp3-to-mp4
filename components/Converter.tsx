@@ -96,6 +96,42 @@ async function safeDelete(ffmpeg: FFmpeg, names: string[]) {
   }
 }
 
+/** Decode any browser-supported image (incl. GIF first frame) to JPEG — avoids FFmpeg GIF hangs. */
+async function imageFileToJpegBytes(
+  file: File,
+  maxEdge: number
+): Promise<Uint8Array> {
+  const bitmap = await createImageBitmap(file);
+  try {
+    const scale = Math.min(1, maxEdge / Math.max(bitmap.width, bitmap.height));
+    // Even dimensions help libx264 / yuv420p
+    let w = Math.max(2, Math.round(bitmap.width * scale));
+    let h = Math.max(2, Math.round(bitmap.height * scale));
+    w -= w % 2;
+    h -= h % 2;
+
+    const canvas = document.createElement("canvas");
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) throw new Error("Canvas not supported in this browser");
+    ctx.fillStyle = "#000";
+    ctx.fillRect(0, 0, w, h);
+    ctx.drawImage(bitmap, 0, 0, w, h);
+
+    const blob = await new Promise<Blob>((resolve, reject) => {
+      canvas.toBlob(
+        (b) => (b ? resolve(b) : reject(new Error("Could not encode JPEG cover"))),
+        "image/jpeg",
+        0.9
+      );
+    });
+    return new Uint8Array(await blob.arrayBuffer());
+  } finally {
+    bitmap.close();
+  }
+}
+
 function buildEncodeArgs(
   frameName: string,
   audioName: string,
@@ -300,9 +336,7 @@ export default function Converter() {
   const convert = async () => {
     if (!imageFile || !audioFile) return;
 
-    const imgExt = fileExt(imageFile, "jpg");
     const audExt = fileExt(audioFile, "mp3");
-    const imageName = `cover.${imgExt}`;
     const audioName = `audio.${audExt}`;
     const frameName = "frame.jpg";
     const outputName = "output.mp4";
@@ -327,42 +361,37 @@ export default function Converter() {
         setVideoUrl(null);
       }
 
-      await safeDelete(ffmpeg, [imageName, audioName, frameName, outputName]);
+      await safeDelete(ffmpeg, [audioName, frameName, outputName]);
+
+      // Browser canvas decodes GIF/WebP/JPG instantly — FFmpeg GIF decode often hangs at 12%
+      setStatusText("Preparing cover frame…");
+      setProgress(8);
+      const maxEdge = tier === "low" ? 854 : 1280;
+      const jpegBytes = await imageFileToJpegBytes(imageFile, maxEdge);
+      setProgress(15);
 
       setStatusText("Writing files…");
-      setProgress(5);
-      await ffmpeg.writeFile(imageName, await fetchFile(imageFile));
+      await ffmpeg.writeFile(frameName, jpegBytes);
+      setProgress(20);
       await ffmpeg.writeFile(audioName, await fetchFile(audioFile));
-      setProgress(12);
-
-      // Single still frame (GIF-safe); JPEG uses less MEMFS than PNG
-      setStatusText("Preparing cover frame…");
-      await ffmpeg.exec([
-        "-i",
-        imageName,
-        "-frames:v",
-        "1",
-        "-q:v",
-        "3",
-        "-update",
-        "1",
-        frameName,
-      ]);
-      await safeDelete(ffmpeg, [imageName]);
-      setProgress(22);
+      setProgress(28);
 
       const label =
         tier === "low"
           ? "Encoding (low memory mode)…"
           : "Encoding H.264 MP4…";
       setStatusText(label);
-      await ffmpeg.exec(
-        buildEncodeArgs(
-          frameName,
-          audioName,
-          outputName,
-          scaleFilter(aspectRatio, tier)
-        )
+      await withTimeout(
+        ffmpeg.exec(
+          buildEncodeArgs(
+            frameName,
+            audioName,
+            outputName,
+            scaleFilter(aspectRatio, tier)
+          )
+        ),
+        10 * 60 * 1000,
+        "Video encode"
       );
 
       setStatusText("Finishing…");
@@ -387,7 +416,6 @@ export default function Converter() {
     };
 
     try {
-      // Phones / 16:9: start in low tier to avoid WASM OOM
       const preferLow =
         aspectRatio === "16:9" ||
         (typeof navigator !== "undefined" &&
