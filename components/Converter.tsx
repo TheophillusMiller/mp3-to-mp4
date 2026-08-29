@@ -41,11 +41,103 @@ function extFromMime(mime: string, fallback: string) {
   return fallback;
 }
 
-function scaleFilter(ratio: AspectRatio) {
-  if (ratio === "16:9") {
-    return "scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2:black";
+function fileExt(file: File, fallback: string) {
+  const fromName = file.name.split(".").pop()?.toLowerCase();
+  if (fromName && /^[a-z0-9]{1,5}$/.test(fromName)) return fromName;
+  return extFromMime(file.type, fallback);
+}
+
+function scaleFilter(ratio: AspectRatio, tier: "normal" | "low" = "normal") {
+  // Keep resolutions modest — 1080p often OOMs ffmpeg.wasm ("index out of bounds")
+  const size =
+    ratio === "16:9"
+      ? tier === "low"
+        ? { w: 854, h: 480 }
+        : { w: 1280, h: 720 }
+      : tier === "low"
+        ? { w: 480, h: 480 }
+        : { w: 720, h: 720 };
+  const { w, h } = size;
+  return `scale=${w}:${h}:force_original_aspect_ratio=decrease,pad=${w}:${h}:(ow-iw)/2:(oh-ih)/2:black`;
+}
+
+function formatFfmpegError(err: unknown) {
+  let message =
+    typeof err === "string"
+      ? err
+      : err instanceof Error
+        ? err.message
+        : "Conversion failed";
+  message = message
+    .replace(/^(Error:\s*)+/i, "")
+    .replace(/^RuntimeError:\s*/i, "")
+    .trim() || "Conversion failed";
+  if (/failed to import ffmpeg-core/i.test(message)) {
+    return "Failed to import ffmpeg-core.js. Redeploy/restart, then hard-refresh.";
   }
-  return "scale=1080:1080:force_original_aspect_ratio=decrease,pad=1080:1080:(ow-iw)/2:(oh-ih)/2:black";
+  if (/fs error|index out of bounds|memory|out of bounds/i.test(message)) {
+    return "Browser ran out of memory while encoding. Try 1:1 Square, a shorter MP3, or a smaller JPG.";
+  }
+  return message;
+}
+
+function isMemoryError(err: unknown) {
+  const message = formatFfmpegError(err);
+  return /memory|fs error|index out of bounds|out of bounds/i.test(message);
+}
+
+async function safeDelete(ffmpeg: FFmpeg, names: string[]) {
+  for (const name of names) {
+    try {
+      await ffmpeg.deleteFile(name);
+    } catch {
+      /* ignore missing files */
+    }
+  }
+}
+
+function buildEncodeArgs(
+  frameName: string,
+  audioName: string,
+  outputName: string,
+  vf: string
+) {
+  return [
+    "-loop",
+    "1",
+    "-framerate",
+    "1",
+    "-i",
+    frameName,
+    "-i",
+    audioName,
+    "-c:v",
+    "libx264",
+    "-preset",
+    "ultrafast",
+    "-crf",
+    "28",
+    "-tune",
+    "stillimage",
+    "-c:a",
+    "aac",
+    "-b:a",
+    "128k",
+    "-ac",
+    "2",
+    "-ar",
+    "44100",
+    "-pix_fmt",
+    "yuv420p",
+    "-vf",
+    vf,
+    "-r",
+    "1",
+    "-shortest",
+    "-movflags",
+    "+faststart",
+    outputName,
+  ];
 }
 
 async function withTimeout<T>(promise: Promise<T>, ms: number, label: string) {
@@ -172,15 +264,8 @@ export default function Converter() {
 
   useEffect(() => {
     void loadFFmpeg().catch((err: unknown) => {
-      let message =
-        err instanceof Error ? err.message : "Failed to load FFmpeg";
-      if (typeof err === "string") message = err;
-      if (/failed to import ffmpeg-core/i.test(message)) {
-        message =
-          "Failed to import ffmpeg-core.js. Stop the server, run npm run dev again, then hard-refresh (Ctrl+Shift+R).";
-      }
       setStatus("error");
-      setError(message);
+      setError(formatFfmpegError(err));
       setStatusText("FFmpeg failed to load");
       setProgress(0);
     });
@@ -215,11 +300,26 @@ export default function Converter() {
   const convert = async () => {
     if (!imageFile || !audioFile) return;
 
-    try {
+    const imgExt = fileExt(imageFile, "jpg");
+    const audExt = fileExt(audioFile, "mp3");
+    const imageName = `cover.${imgExt}`;
+    const audioName = `audio.${audExt}`;
+    const frameName = "frame.jpg";
+    const outputName = "output.mp4";
+
+    const resetEngine = () => {
+      try {
+        ffmpegRef.current?.terminate();
+      } catch {
+        /* ignore */
+      }
+      ffmpegRef.current = null;
+      loadingRef.current = null;
+    };
+
+    const runEncode = async (tier: "normal" | "low") => {
       const ffmpeg = await loadFFmpeg();
       setStatus("converting");
-      setStatusText("Writing files into virtual FS…");
-      setProgress(2);
       setError(null);
 
       if (videoUrl) {
@@ -227,94 +327,88 @@ export default function Converter() {
         setVideoUrl(null);
       }
 
-      const imgExt = extFromMime(imageFile.type, "jpg");
-      const audExt = extFromMime(audioFile.type, "mp3");
-      const imageName = `cover.${imgExt}`;
-      const audioName = `audio.${audExt}`;
-      const outputName = "output.mp4";
+      await safeDelete(ffmpeg, [imageName, audioName, frameName, outputName]);
 
-      // Clean previous run artifacts if any
-      try {
-        await ffmpeg.deleteFile(imageName);
-      } catch {
-        /* ignore */
-      }
-      try {
-        await ffmpeg.deleteFile(audioName);
-      } catch {
-        /* ignore */
-      }
-      try {
-        await ffmpeg.deleteFile(outputName);
-      } catch {
-        /* ignore */
-      }
-
+      setStatusText("Writing files…");
+      setProgress(5);
       await ffmpeg.writeFile(imageName, await fetchFile(imageFile));
-      setProgress(8);
-      setStatusText("Encoding H.264 MP4…");
       await ffmpeg.writeFile(audioName, await fetchFile(audioFile));
       setProgress(12);
 
-      const vf = scaleFilter(aspectRatio);
-
-      // -loop 1 holds the still image; -shortest ends when audio ends
+      // Single still frame (GIF-safe); JPEG uses less MEMFS than PNG
+      setStatusText("Preparing cover frame…");
       await ffmpeg.exec([
-        "-loop",
-        "1",
         "-i",
         imageName,
-        "-i",
-        audioName,
-        "-c:v",
-        "libx264",
-        "-tune",
-        "stillimage",
-        "-c:a",
-        "aac",
-        "-b:a",
-        "192k",
-        "-pix_fmt",
-        "yuv420p",
-        "-vf",
-        vf,
-        "-shortest",
-        "-movflags",
-        "+faststart",
-        outputName,
+        "-frames:v",
+        "1",
+        "-q:v",
+        "3",
+        "-update",
+        "1",
+        frameName,
       ]);
+      await safeDelete(ffmpeg, [imageName]);
+      setProgress(22);
+
+      const label =
+        tier === "low"
+          ? "Encoding (low memory mode)…"
+          : "Encoding H.264 MP4…";
+      setStatusText(label);
+      await ffmpeg.exec(
+        buildEncodeArgs(
+          frameName,
+          audioName,
+          outputName,
+          scaleFilter(aspectRatio, tier)
+        )
+      );
 
       setStatusText("Finishing…");
-      setProgress(99);
+      setProgress(95);
 
       const data = await ffmpeg.readFile(outputName);
       const bytes =
         typeof data === "string"
           ? new TextEncoder().encode(data)
           : new Uint8Array(data);
-      // Copy into a fresh ArrayBuffer-backed view for Blob compatibility
       const copy = new Uint8Array(bytes.byteLength);
       copy.set(bytes);
       const blob = new Blob([copy], { type: "video/mp4" });
       const url = URL.createObjectURL(blob);
 
+      await safeDelete(ffmpeg, [frameName, audioName, outputName]);
+
       setVideoUrl(url);
       setProgress(100);
       setStatus("done");
       setStatusText("Video ready");
+    };
+
+    try {
+      // Phones / 16:9: start in low tier to avoid WASM OOM
+      const preferLow =
+        aspectRatio === "16:9" ||
+        (typeof navigator !== "undefined" &&
+          /Mobi|Android|iPhone|iPad/i.test(navigator.userAgent));
+
+      try {
+        await runEncode(preferLow ? "low" : "normal");
+      } catch (firstErr) {
+        if (!isMemoryError(firstErr) && preferLow) throw firstErr;
+        console.warn("[ffmpeg] retrying at lower settings", firstErr);
+        resetEngine();
+        setStatusText("Retrying at lower resolution…");
+        setProgress(10);
+        await runEncode("low");
+      }
     } catch (err) {
       console.error(err);
-      let message =
-        err instanceof Error ? err.message : "Conversion failed";
-      // FFmpeg worker sometimes stringifies errors
-      if (typeof err === "string") message = err;
-      if (/failed to import ffmpeg-core/i.test(message)) {
-        message =
-          "Failed to import ffmpeg-core.js. Restart the dev server after the latest fix (ESM core), then hard-refresh.";
-      }
+      resetEngine();
       setStatus("error");
-      setError(message);
-      setStatusText("Something went wrong");
+      setError(formatFfmpegError(err));
+      setStatusText("Conversion failed");
       setProgress(0);
     }
   };
@@ -497,7 +591,7 @@ export default function Converter() {
                       : "bg-white/70 text-ink-700 ring-1 ring-[var(--line)]"
                   }`}
                 >
-                  {ratio === "1:1" ? "1:1 Square" : "16:9 Widescreen"}
+                  {ratio === "1:1" ? "1:1 · 720p" : "16:9 · 720p"}
                 </button>
               );
             })}
@@ -556,20 +650,20 @@ export default function Converter() {
                 <button
                   type="button"
                   onClick={() => {
+                    if (imageFile && audioFile) {
+                      void convert();
+                      return;
+                    }
                     void loadFFmpeg().catch((err: unknown) => {
-                      const message =
-                        err instanceof Error
-                          ? err.message
-                          : "Failed to load FFmpeg";
                       setStatus("error");
-                      setError(message);
+                      setError(formatFfmpegError(err));
                       setStatusText("FFmpeg failed to load");
                       setProgress(0);
                     });
                   }}
                   className="flex min-h-11 w-full items-center justify-center rounded-xl bg-ink-900 text-sm font-semibold text-white active:scale-[0.99]"
                 >
-                  Retry loading engine
+                  {imageFile && audioFile ? "Try convert again" : "Retry loading engine"}
                 </button>
               </div>
             )}

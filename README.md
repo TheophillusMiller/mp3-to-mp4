@@ -6,7 +6,7 @@ Mobile-first Next.js app that merges a still image and an MP3 into an H.264 MP4 
 
 - Large, touch-friendly upload buttons (`accept="image/*"` and `accept="audio/*,audio/mp3,audio/mpeg"`)
 - Instant cover-image preview
-- Aspect ratio: **1:1** (1080×1080) or **16:9** (1920×1080)
+- Aspect ratio: **1:1** or **16:9** (about 720p; lower if memory is tight)
 - Progress bar + status text while rendering
 - Inline video player and **Download Video**
 - COOP / COEP headers so SharedArrayBuffer / WASM work on Chrome and Safari
@@ -40,6 +40,8 @@ The first visit loads the FFmpeg WASM engine (~30MB) from `/ffmpeg/`. That can t
 ### Typical render time
 
 Depends on audio length and device (phone is slower than desktop). A few-minute song often takes **about 1–5 minutes** on a phone, less on a laptop. Keep the tab open and the screen on while “Rendering video…” is active.
+
+Output is capped around **720p** (or lower on phones / retries) so ffmpeg.wasm does not run out of memory.
 
 ## Scripts
 
