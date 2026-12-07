@@ -1,7 +1,9 @@
 # CoverClip — Image + MP3 → MP4
 
 Mobile-first Next.js app that merges a still image and an MP3 into an H.264 MP4 using `@ffmpeg/ffmpeg` (WebAssembly). **All processing runs in the browser** — nothing is uploaded to a server.
+**[Live Demo](https://mp3-to-mp4-five.vercel.app/)**
 
+![CoverClip Preview](./preview1.png)
 ## Features
 
 - Large, touch-friendly upload buttons (`accept="image/*"` and `accept="audio/*,audio/mp3,audio/mpeg"`)
